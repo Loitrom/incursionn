@@ -11,7 +11,7 @@ jobs:
         with: { gradle-version: '8.10' }
       - name: compilar
         run: |
-          unzip -o incursion-v2*.zip
-          gradle build -p incursion-mod
+          find incursion-v2 -type f
+          gradle build -p incursion-v2/incursion-mod
       - uses: actions/upload-artifact@v4
-        with: { name: mod, path: incursion-mod/build/libs/*.jar }
+        with: { name: mod, path: incursion-v2/incursion-mod/build/libs/*.jar }
