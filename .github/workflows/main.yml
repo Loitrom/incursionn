@@ -11,9 +11,7 @@ jobs:
         with: { gradle-version: '8.10' }
       - name: compilar
         run: |
-          find . -type f -not -path './.git/*'
-          FILE=$(grep -rl "0.2.0" --include=build.gradle . | head -n 1)
-          if [ -z "$FILE" ]; then echo "error: no encuentro el build.gradle de la 0.2.0"; exit 1; fi
-          gradle build -p "$(dirname "$FILE")"
+          unzip -o incursion-v2*.zip
+          gradle build -p incursion-mod
       - uses: actions/upload-artifact@v4
-        with: { name: mod, path: '**/build/libs/*.jar' }
+        with: { name: mod, path: incursion-mod/build/libs/*.jar }
