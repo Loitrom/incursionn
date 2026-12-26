@@ -10,25 +10,36 @@ import java.util.zip.InflaterInputStream;
 
 /** Lee la superficie de una carpeta que contiene region/, alrededor de 0,0. */
 public final class WorldReader {
-    public static byte[] read(Path dir, int radius, int step) throws IOException {
-        int per = 16 / step, size = radius * 2 * per;
-        ByteBuffer out = ByteBuffer.allocate(size * size * 2);
-        for (int cz = -radius; cz < radius; cz++)
-            for (int cx = -radius; cx < radius; cx++) {
-                NbtCompound chunk = chunk(dir, cx, cz);
-                if (chunk == null) continue;
-                long[] map = chunk.getCompound("Heightmaps").getLongArray("WORLD_SURFACE");
-                if (map.length == 0) continue;
-                NbtList sections = chunk.getList("sections", NbtElement.COMPOUND_TYPE);
-                for (int z = 0; z < 16; z += step)
-                    for (int x = 0; x < 16; x += step) {
-                        int column = z * 16 + x;
-                        int value = (int) ((map[column / 7] >>> (column % 7 * 9)) & 511);
-                        if (value == 0) continue;
-                        int y = value - 65;
-                        int cell = ((cz + radius) * per + z / step) * size + (cx + radius) * per + x / step;
-                        out.putShort(cell * 2, (short) (((y + 64) << 6) | color(sections, x, y, z)));
-                    }
+    /** Radio en bloques de cada nivel de detalle: cerca, media y lejos. */
+    public static final int[] RADII = {256, 768, 2048, 5120};
+
+    public static int step(int level, int near) { return level == 0 ? near : level == 1 ? 4 : level == 2 ? 16 : 32; }
+
+    public static byte[] read(Path dir, int radius, int step) {
+        int stride = Math.max(1, step / 16), per = 16 * stride / step, inc = Math.min(step, 16);
+        int size = 2 * radius / step, half = radius / 16;
+        ByteBuffer out = ByteBuffer.allocate(size * size * 3);
+        for (int cz = -half; cz < half; cz += stride)
+            for (int cx = -half; cx < half; cx += stride) {
+                try {
+                    NbtCompound chunk = chunk(dir, cx, cz);
+                    if (chunk == null) continue;
+                    long[] map = chunk.getCompound("Heightmaps").getLongArray("MOTION_BLOCKING");
+                    if (map.length == 0) continue;
+                    NbtList sections = chunk.getList("sections", NbtElement.COMPOUND_TYPE);
+                    for (int z = 0; z < 16; z += inc)
+                        for (int x = 0; x < 16; x += inc) {
+                            int column = z * 16 + x;
+                            int value = (int) ((map[column / 7] >>> (column % 7 * 9)) & 511);
+                            if (value == 0) continue;
+                            int y = value - 65;
+                            int cell = ((cz + half) / stride * per + z / inc) * size + (cx + half) / stride * per + x / inc;
+                            int v = ((y + 64) << 15) | block(sections, x, y, z);
+                            out.put(cell * 3, (byte) (v >> 16)).put(cell * 3 + 1, (byte) (v >> 8)).put(cell * 3 + 2, (byte) v);
+                        }
+                } catch (Exception e) {
+                    // chunk dañado o a medio guardar: se deja vacío
+                }
             }
         return out.array();
     }
@@ -52,7 +63,7 @@ public final class WorldReader {
         }
     }
 
-    private static int color(NbtList sections, int x, int y, int z) {
+    private static int block(NbtList sections, int x, int y, int z) {
         for (int i = 0; i < sections.size(); i++) {
             NbtCompound section = sections.getCompound(i);
             if (section.getByte("Y") != (y >> 4)) continue;
@@ -67,9 +78,9 @@ public final class WorldReader {
                 index = (int) ((data[pos / (64 / bits)] >>> (pos % (64 / bits) * bits)) & ((1L << bits) - 1));
             }
             Identifier id = Identifier.tryParse(palette.getCompound(index).getString("Name"));
-            int c = id == null ? 0 : Registries.BLOCK.get(id).getDefaultMapColor().id;
-            return c == 0 ? 11 : c; // 11 = gris piedra
+            int raw = id == null ? 0 : Registries.BLOCK.getRawId(Registries.BLOCK.get(id));
+            return raw == 0 ? 1 : raw; // 1 = piedra
         }
-        return 11;
+        return 1;
     }
 }

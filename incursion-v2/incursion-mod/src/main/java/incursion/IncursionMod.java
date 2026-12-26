@@ -22,19 +22,21 @@ import static net.minecraft.server.command.CommandManager.*;
 public class IncursionMod implements ModInitializer {
     public static final RegistryKey<World> WORLD_B =
         RegistryKey.of(RegistryKeys.WORLD, Identifier.of("incursion", "mundo_b"));
-    private static int radius = 16, step = 4, left, total;
-    private static byte[] skyB, skyA; // superficie de B (se ve desde A) y al revés
+    private static int levels = 4, step = 2, left, total;
+    private static volatile int generation;
+    private static int usedStep = 2;
+    private static final byte[][] skyB = new byte[4][], skyA = new byte[4][];
+    private static final java.util.Set<java.util.UUID> crossed = new java.util.HashSet<>();
 
     @Override public void onInitialize() {
         PayloadTypeRegistry.playS2C().register(SkyPayload.ID, SkyPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(ConfigPayload.ID, ConfigPayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(ConfigPayload.ID, (p, ctx) -> {
             if (!ctx.player().hasPermissionLevel(2)) return;
-            radius = p.radius() >= 32 ? 32 : p.radius() >= 24 ? 24 : 16;
-            step = p.step() <= 1 ? 1 : p.step() == 2 ? 2 : 4;
-            if (radius * 32 / step > 512) step *= 2; // límite de tamaño del paquete
+            levels = Math.max(1, Math.min(4, p.radius()));
+            step = p.step() <= 1 ? 1 : 2;
             reload(ctx.server());
-            ctx.player().sendMessage(Text.literal("Cielo: " + radius * 32 + " bloques, detalle 1:" + step));
+            ctx.player().sendMessage(Text.literal("Cargando cielo en segundo plano..."));
         });
         CommandRegistrationCallback.EVENT.register((d, access, env) -> d.register(literal("incursion")
             .requires(s -> s.hasPermissionLevel(2))
@@ -45,10 +47,14 @@ public class IncursionMod implements ModInitializer {
                     sendAll(c.getSource().getServer()); return 1; })))
             .then(literal("stop").executes(c -> { left = total = 0; sendAll(c.getSource().getServer()); return 1; }))));
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            if (skyB == null) reload(server); else send(handler.player);
+            if (skyB[0] == null) reload(server); else send(handler.player);
         });
         ServerTickEvents.END_SERVER_TICK.register(IncursionMod::tick);
-        ServerLifecycleEvents.SERVER_STOPPED.register(s -> { skyA = skyB = null; left = total = 0; });
+        ServerLifecycleEvents.SERVER_STOPPED.register(s -> {
+            generation++;
+            java.util.Arrays.fill(skyA, null); java.util.Arrays.fill(skyB, null);
+            crossed.clear(); left = total = 0;
+        });
     }
 
     private static Path root(MinecraftServer s) { return s.getSavePath(WorldSavePath.ROOT).toAbsolutePath().normalize(); }
@@ -87,36 +93,77 @@ public class IncursionMod implements ModInitializer {
     private static void reload(MinecraftServer server) {
         if (!Files.isDirectory(dirB(server).resolve("region"))) return;
         server.saveAll(true, true, false);
-        try {
-            skyB = WorldReader.read(dirB(server), radius, step);
-            skyA = WorldReader.read(root(server), radius, step);
-            sendAll(server);
-        } catch (IOException e) {
-            server.getPlayerManager().broadcast(Text.literal("Incursion: " + e.getMessage()), false);
-        }
+        Path a = root(server), b = dirB(server);
+        int gen = ++generation, count = levels, near = step;
+        Thread worker = new Thread(() -> {
+            for (int l = 0; l < count && gen == generation; l++) {
+                int level = l, s = WorldReader.step(l, near);
+                byte[] newB = WorldReader.read(b, WorldReader.RADII[l], s);
+                byte[] newA = WorldReader.read(a, WorldReader.RADII[l], s);
+                server.execute(() -> {
+                    if (gen != generation) return;
+                    if (level == 0) {
+                        usedStep = near;
+                        java.util.Arrays.fill(skyA, null); java.util.Arrays.fill(skyB, null);
+                    }
+                    skyB[level] = newB; skyA[level] = newA;
+                    server.getPlayerManager().getPlayerList().forEach(p -> send(p, level));
+                });
+            }
+        }, "incursion-lector");
+        worker.setDaemon(true);
+        worker.start();
     }
 
-    private static void send(ServerPlayerEntity p) {
-        if (skyB == null) return;
-        byte[] cells = p.getServerWorld().getRegistryKey() == WORLD_B ? skyA : skyB;
-        ServerPlayNetworking.send(p, new SkyPayload(total, left, radius * 32 / step, step, cells));
+    private static void send(ServerPlayerEntity p, int l) {
+        byte[] cells = p.getServerWorld().getRegistryKey() == WORLD_B ? skyA[l] : skyB[l];
+        if (cells == null) return;
+        ServerPlayNetworking.send(p, new SkyPayload(total, left, l, WorldReader.RADII[l],
+            WorldReader.step(l, usedStep), cells));
     }
+
+    private static void send(ServerPlayerEntity p) { for (int l = 0; l < 4; l++) send(p, l); }
 
     private static void sendAll(MinecraftServer s) { s.getPlayerManager().getPlayerList().forEach(IncursionMod::send); }
 
+    private static int height(byte[][] data, int x, int z) {
+        for (int l = 0; l < 4; l++) {
+            int r = WorldReader.RADII[l], s = WorldReader.step(l, usedStep);
+            if (data[l] == null || x < -r || x >= r || z < -r || z >= r) continue;
+            int k = ((z + r) / s * (2 * r / s) + (x + r) / s) * 3;
+            int v = ((data[l][k] & 255) << 16) | ((data[l][k + 1] & 255) << 8) | (data[l][k + 2] & 255);
+            if (v != 0) return (v >> 15) - 64;
+        }
+        return 63;
+    }
+
+    /** Mitad de la distancia entre el suelo de aquí y la superficie que hay encima. */
+    private static int limit(boolean inB, int x, int z) {
+        float progress = total > 0 ? 1f - (float) left / total : 0;
+        float base = 430 - 250 * progress * progress;
+        int here = height(inB ? skyB : skyA, x, z), there = height(inB ? skyA : skyB, x, z);
+        return (int) Math.max(here + 12, Math.min(310, (here + base - (there - 63)) / 2));
+    }
+
     private static void tick(MinecraftServer server) {
-        if (skyB == null) return;
+        if (skyB[0] == null) return;
         ServerWorld a = server.getOverworld(), b = server.getWorld(WORLD_B);
         for (ServerPlayerEntity p : java.util.List.copyOf(server.getPlayerManager().getPlayerList())) {
             ServerWorld from = p.getServerWorld();
-            if (b != null && p.getY() > 250 && (from == a || from == b)) {
+            if (from != a && from != b) continue;
+            int px = p.getBlockX(), pz = p.getBlockZ(), limit = limit(from == b, px, pz);
+            // Tras cruzar hay que bajar un poco antes de poder volver
+            if (p.getY() < limit - 8) crossed.remove(p.getUuid());
+            if (b != null && p.getY() > limit && crossed.add(p.getUuid())) {
+                ServerWorld to = from == a ? b : a;
+                to.getChunk(px >> 4, pz >> 4);
+                int ground = to.getTopY(Heightmap.Type.MOTION_BLOCKING, px, pz);
                 p.addStatusEffect(new StatusEffectInstance(StatusEffects.SLOW_FALLING, 600));
-                p.teleport(from == a ? b : a, p.getX(), 248, p.getZ(), p.getYaw(), -p.getPitch());
+                p.teleport(to, p.getX(), Math.max(limit(to == b, px, pz) - 4, ground + 3), p.getZ(), p.getYaw(), -p.getPitch());
                 p.fallDistance = 0;
                 send(p);
-            } else if (left > 0 && left < total / 20 && left % 10 == 0 && (from == a || from == b)) {
-                int x = p.getBlockX() + from.random.nextBetween(-48, 48);
-                int z = p.getBlockZ() + from.random.nextBetween(-48, 48);
+            } else if (left > 0 && left < total / 20 && left % 10 == 0) {
+                int x = px + from.random.nextBetween(-48, 48), z = pz + from.random.nextBetween(-48, 48);
                 from.createExplosion(null, x, from.getTopY(Heightmap.Type.WORLD_SURFACE, x, z), z, 6f,
                     World.ExplosionSourceType.TNT);
             }
