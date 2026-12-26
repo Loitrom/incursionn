@@ -13,6 +13,7 @@ import net.minecraft.client.texture.*;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.random.Random;
 import net.minecraft.client.gl.VertexBuffer;
 import net.minecraft.client.option.KeyBinding;
@@ -26,9 +27,10 @@ import java.util.*;
 public class IncursionClient implements ClientModInitializer {
     private static SkyPayload sky;
     private static final VertexBuffer[] meshes = new VertexBuffer[4];
-    private static final Map<Long, byte[]> data = new HashMap<>();
-    private static final Map<Long, VertexBuffer> chunks = new HashMap<>();
-    private static final Set<Long> dirty = new LinkedHashSet<>();
+    // Índice 0 = mundo A, 1 = mundo B. Se guardan los dos para que cruzar sea inmediato
+    private static final List<Map<Long, byte[]>> data = List.of(new HashMap<>(), new HashMap<>());
+    private static final List<Map<Long, VertexBuffer>> chunks = List.of(new HashMap<>(), new HashMap<>());
+    private static final List<Set<Long>> dirty = List.of(new LinkedHashSet<>(), new LinkedHashSet<>());
     private static int left, lastMapColor;
 
     @Override public void onInitializeClient() {
@@ -37,13 +39,13 @@ public class IncursionClient implements ClientModInitializer {
         ClientPlayNetworking.registerGlobalReceiver(SkyPayload.ID, (p, ctx) -> {
             sky = p; left = p.left();
             if (p.level() == -1) close();
-            else if (p.level() == -2) {
-                int x = p.radius(), z = p.step();
-                data.put(ChunkPos.toLong(x, z), p.cells());
+            else if (p.level() == -2 || p.level() == -4) {
+                int w = p.level() == -4 ? 1 : 0, x = p.radius(), z = p.step();
+                data.get(w).put(ChunkPos.toLong(x, z), p.cells());
                 // También se rehacen los vecinos para cerrar las paredes del borde
-                dirty.add(ChunkPos.toLong(x, z));
-                dirty.add(ChunkPos.toLong(x - 1, z));
-                dirty.add(ChunkPos.toLong(x, z - 1));
+                dirty.get(w).add(ChunkPos.toLong(x, z));
+                dirty.get(w).add(ChunkPos.toLong(x - 1, z));
+                dirty.get(w).add(ChunkPos.toLong(x, z - 1));
             } else if (p.level() > 0) build(p);
         });
         ClientPlayConnectionEvents.DISCONNECT.register((h, c) -> c.execute(() -> { sky = null; close(); }));
@@ -57,36 +59,47 @@ public class IncursionClient implements ClientModInitializer {
 
     private static void close() {
         for (int l = 0; l < 4; l++) if (meshes[l] != null) { meshes[l].close(); meshes[l] = null; }
-        chunks.values().forEach(VertexBuffer::close);
-        chunks.clear(); data.clear(); dirty.clear();
+        for (int w = 0; w < 2; w++) {
+            chunks.get(w).values().forEach(VertexBuffer::close);
+            chunks.get(w).clear(); data.get(w).clear(); dirty.get(w).clear();
+        }
+    }
+
+    /** El mundo que se ve en el cielo es el que no estás pisando. */
+    private static int skyWorld() {
+        var world = MinecraftClient.getInstance().world;
+        return world != null && world.getRegistryKey() == IncursionMod.WORLD_B ? 0 : 1;
     }
 
     private static void update(int cx, int cz) {
         int max = ConfigScreen.distance + 2;
-        for (var it = data.keySet().iterator(); it.hasNext();) {
-            long k = it.next();
-            if (Math.max(Math.abs(ChunkPos.getPackedX(k) - cx), Math.abs(ChunkPos.getPackedZ(k) - cz)) <= max) continue;
-            VertexBuffer old = chunks.remove(k);
-            if (old != null) old.close();
-            it.remove();
-        }
-        var it = dirty.iterator();
-        for (int n = 0; n < 8 && it.hasNext(); n++) {
-            long k = it.next();
-            it.remove();
-            if (data.containsKey(k)) buildChunk(k);
-        }
+        for (int w = 0; w < 2; w++)
+            for (var it = data.get(w).keySet().iterator(); it.hasNext();) {
+                long k = it.next();
+                if (Math.max(Math.abs(ChunkPos.getPackedX(k) - cx), Math.abs(ChunkPos.getPackedZ(k) - cz)) <= max) continue;
+                VertexBuffer old = chunks.get(w).remove(k);
+                if (old != null) old.close();
+                it.remove();
+            }
+        // Máximo 4 ms por tick construyendo mallas, primero las que se ven
+        long end = System.nanoTime() + 4_000_000L;
+        for (int w : new int[]{skyWorld(), 1 - skyWorld()})
+            for (var it = dirty.get(w).iterator(); it.hasNext() && System.nanoTime() < end;) {
+                long k = it.next();
+                it.remove();
+                if (data.get(w).containsKey(k)) buildChunk(w, k);
+            }
     }
 
-    private static int cell(int cx, int cz, int x, int z) {
+    private static int cell(int world, int cx, int cz, int x, int z) {
         if (x > 15) { cx++; x = 0; }
         if (z > 15) { cz++; z = 0; }
-        byte[] d = data.get(ChunkPos.toLong(cx, cz));
+        byte[] d = data.get(world).get(ChunkPos.toLong(cx, cz));
         return d == null ? 0 : value(d, z * 16 + x);
     }
 
-    private static void buildChunk(long key) {
-        VertexBuffer old = chunks.remove(key);
+    private static void buildChunk(int world, long key) {
+        VertexBuffer old = chunks.get(world).remove(key);
         if (old != null) old.close();
         int cx = ChunkPos.getPackedX(key), cz = ChunkPos.getPackedZ(key);
         BufferBuilder b = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_TEXTURE_COLOR);
@@ -94,14 +107,14 @@ public class IncursionClient implements ClientModInitializer {
         boolean any = false;
         for (int z = 0; z < 16; z++)
             for (int x = 0; x < 16; x++) {
-                int v = cell(cx, cz, x, z);
+                int v = cell(world, cx, cz, x, z);
                 if (v == 0) continue;
                 any = true;
                 Look look = looks.computeIfAbsent(v & 32767, IncursionClient::look);
                 float y = -((v >> 15) - 127);
                 quad(b, look.top, look.topColor, 1f, x, y, z, x + 1, y, z, x + 1, y, z + 1, x, y, z + 1);
                 for (int axis = 0; axis < 2; axis++) {
-                    int o = axis == 0 ? cell(cx, cz, x + 1, z) : cell(cx, cz, x, z + 1);
+                    int o = axis == 0 ? cell(world, cx, cz, x + 1, z) : cell(world, cx, cz, x, z + 1);
                     float y2 = -((o >> 15) - 127);
                     if (o == 0 || y2 == y) continue;
                     int parts = Math.min(24, (int) Math.abs(y2 - y));
@@ -117,7 +130,7 @@ public class IncursionClient implements ClientModInitializer {
         mesh.bind();
         mesh.upload(b.end());
         VertexBuffer.unbind();
-        chunks.put(key, mesh);
+        chunks.get(world).put(key, mesh);
     }
 
     // Una malla por nivel, guardada en la tarjeta gráfica
@@ -227,8 +240,12 @@ public class IncursionClient implements ClientModInitializer {
             mesh.draw(view, projection, GameRenderer.getPositionColorProgram());
         }
         RenderSystem.setShaderTexture(0, SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE);
-        for (var entry : chunks.entrySet()) {
+        for (var entry : chunks.get(skyWorld()).entrySet()) {
             double x = ChunkPos.getPackedX(entry.getKey()) * 16 - cam.x, z = ChunkPos.getPackedZ(entry.getKey()) * 16 - cam.z;
+            // Lo que queda fuera de la pantalla no se dibuja
+            double wx = x + cam.x, wz = z + cam.z;
+            if (context.frustum() != null
+                    && !context.frustum().isVisible(new Box(wx, base - 260, wz, wx + 16, base + 130, wz + 16))) continue;
             view.set(camera).translate((float) x, (float) (base - cam.y), (float) z);
             entry.getValue().bind();
             entry.getValue().draw(view, projection, GameRenderer.getPositionTexColorProgram());

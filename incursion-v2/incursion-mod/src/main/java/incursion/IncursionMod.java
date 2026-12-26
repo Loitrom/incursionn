@@ -32,7 +32,7 @@ public class IncursionMod implements ModInitializer {
     private static volatile int generation;
     private static final byte[][] farB = new byte[4][], farA = new byte[4][];
     private static final Set<UUID> crossed = new HashSet<>();
-    private static final Map<UUID, Set<Long>> sent = new HashMap<>();
+    private static final Map<UUID, Set<Long>> sentA = new HashMap<>(), sentB = new HashMap<>();
     private static final Map<Long, byte[]> surfaceA = new HashMap<>(), surfaceB = new HashMap<>();
     private static final Map<Long, Integer> groundA = new HashMap<>(), groundB = new HashMap<>();
     private static final ChunkTicketType<ChunkPos> TICKET =
@@ -56,14 +56,14 @@ public class IncursionMod implements ModInitializer {
                     c.getSource().getServer().getPlayerManager().getPlayerList().forEach(p -> packet(p, -3, 0, 0, new byte[0])); return 1; })))
             .then(literal("stop").executes(c -> { left = total = 0; c.getSource().getServer().getPlayerManager().getPlayerList().forEach(p -> packet(p, -3, 0, 0, new byte[0])); return 1; }))));
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            sent.remove(handler.player.getUuid()); if (!active) reload(server); else send(handler.player);
+            if (!active) reload(server); else send(handler.player);
         });
         ServerTickEvents.END_SERVER_TICK.register(IncursionMod::tick);
         ServerLifecycleEvents.SERVER_STOPPED.register(s -> {
             generation++;
             Arrays.fill(farA, null); Arrays.fill(farB, null);
             surfaceA.clear(); surfaceB.clear(); groundA.clear(); groundB.clear();
-            sent.clear(); crossed.clear(); active = false; left = total = 0;
+            sentA.clear(); sentB.clear(); crossed.clear(); active = false; left = total = 0;
         });
     }
 
@@ -104,7 +104,6 @@ public class IncursionMod implements ModInitializer {
         if (!Files.isDirectory(dirB(server).resolve("region"))) return;
         active = true;
         Arrays.fill(farA, null); Arrays.fill(farB, null);
-        sent.clear();
         sendAll(server);
         int gen = ++generation;
         if (!far) return;
@@ -137,7 +136,8 @@ public class IncursionMod implements ModInitializer {
     }
 
     private static void send(ServerPlayerEntity p) {
-        sent.remove(p.getUuid());
+        sentA.remove(p.getUuid());
+        sentB.remove(p.getUuid());
         packet(p, -1, 0, 0, new byte[0]);
         for (int l = 1; l < 4; l++) sendFar(p, l);
     }
@@ -160,11 +160,12 @@ public class IncursionMod implements ModInitializer {
     }
 
     /** Pide al otro mundo los chunks cercanos (generándolos si hace falta) y los envía poco a poco. */
-    private static void stream(ServerPlayerEntity p, ServerWorld other) {
+    private static void stream(ServerPlayerEntity p, ServerWorld world, boolean own) {
+        boolean isB = world.getRegistryKey() == WORLD_B;
         int cx = p.getBlockX() >> 4, cz = p.getBlockZ() >> 4;
-        Set<Long> done = sent.computeIfAbsent(p.getUuid(), u -> new HashSet<>());
+        Set<Long> done = (isB ? sentB : sentA).computeIfAbsent(p.getUuid(), u -> new HashSet<>());
         done.removeIf(k -> Math.max(Math.abs(ChunkPos.getPackedX(k) - cx), Math.abs(ChunkPos.getPackedZ(k) - cz)) > distance + 2);
-        Map<Long, byte[]> cache = other.getRegistryKey() == WORLD_B ? surfaceB : surfaceA;
+        Map<Long, byte[]> cache = isB ? surfaceB : surfaceA;
         int pending = 0, sentNow = 0;
         for (int r = 0; r <= distance; r++)
             for (int dx = -r; dx <= r; dx++)
@@ -172,15 +173,16 @@ public class IncursionMod implements ModInitializer {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
                     ChunkPos pos = new ChunkPos(cx + dx, cz + dz);
                     if (done.contains(pos.toLong())) continue;
-                    other.getChunkManager().addTicket(TICKET, pos, 0, pos);
-                    WorldChunk chunk = other.getChunkManager().getWorldChunk(pos.x, pos.z);
+                    // En el mundo que pisas solo se aprovechan los chunks ya cargados
+                    if (!own) world.getChunkManager().addTicket(TICKET, pos, 0, pos);
+                    WorldChunk chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
                     if (chunk != null) {
                         byte[] data = surface(chunk);
                         cache.put(pos.toLong(), data);
-                        packet(p, -2, pos.x, pos.z, data);
+                        packet(p, isB ? -4 : -2, pos.x, pos.z, data);
                         done.add(pos.toLong());
                         sentNow++;
-                    } else pending++;
+                    } else if (!own) pending++;
                     if (pending >= 8 || sentNow >= 4) return;
                 }
     }
@@ -211,7 +213,8 @@ public class IncursionMod implements ModInitializer {
             ServerWorld from = p.getServerWorld();
             if (from != a && from != b) continue;
             ServerWorld to = from == a ? b : a;
-            stream(p, to);
+            stream(p, from, true);
+            stream(p, to, false);
             int px = p.getBlockX(), pz = p.getBlockZ(), limit = limit(from, px, pz);
             if (p.getY() < limit - 8) crossed.remove(p.getUuid());
             if (p.getY() > limit && crossed.add(p.getUuid())) {
@@ -220,7 +223,9 @@ public class IncursionMod implements ModInitializer {
                 p.addStatusEffect(new StatusEffectInstance(StatusEffects.SLOW_FALLING, 600));
                 p.teleport(to, p.getX(), Math.max(limit(to, px, pz) - 4, ground + 3), p.getZ(), p.getYaw(), -p.getPitch());
                 p.fallDistance = 0;
-                send(p);
+                // No se borra nada: solo se refresca poco a poco el mundo que acabas de dejar
+                (from == a ? sentA : sentB).remove(p.getUuid());
+                for (int l = 1; l < 4; l++) sendFar(p, l);
             } else if (left > 0 && left < total / 20 && left % 10 == 0) {
                 int x = px + from.random.nextBetween(-48, 48), z = pz + from.random.nextBetween(-48, 48);
                 from.createExplosion(null, x, from.getTopY(Heightmap.Type.WORLD_SURFACE, x, z), z, 6f,
