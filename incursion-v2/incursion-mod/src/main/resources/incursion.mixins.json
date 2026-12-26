@@ -1,0 +1,2 @@
+{"required":true,"package":"incursion.mixin","compatibilityLevel":"JAVA_21",
+ "mixins":["SeedMixin"],"injectors":{"defaultRequire":1}}

@@ -1,3 +1,4 @@
 {"schemaVersion":1,"id":"incursion","version":"0.2.0","name":"Incursion","environment":"*",
  "entrypoints":{"main":["incursion.IncursionMod"],"client":["incursion.IncursionClient"]},
+ "mixins":["incursion.mixins.json"],
  "depends":{"minecraft":"1.21.1","fabric-api":"*","java":">=21"}}

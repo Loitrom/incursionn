@@ -24,6 +24,7 @@ import net.minecraft.sound.*;
 import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.world.chunk.WorldChunk;
 import static net.minecraft.server.command.CommandManager.*;
 
@@ -38,7 +39,9 @@ public class IncursionMod implements ModInitializer {
     private static final Map<UUID, Set<Long>> sentA = new HashMap<>(), sentB = new HashMap<>();
     private static final Map<Long, byte[]> surfaceA = new HashMap<>(), surfaceB = new HashMap<>();
     private static final Map<Long, Integer> groundA = new HashMap<>(), groundB = new HashMap<>();
-    private static int cursor;
+    private static int cursor, scan;
+    // Huella de lo último enviado de cada chunk, para reenviarlo solo si cambia
+    private static final Map<UUID, Map<Long, Integer>> seenA = new HashMap<>(), seenB = new HashMap<>();
     private static final ChunkTicketType<ChunkPos> TICKET =
         ChunkTicketType.create("incursion", Comparator.comparingLong((ChunkPos c) -> c.toLong()), 100);
 
@@ -67,7 +70,7 @@ public class IncursionMod implements ModInitializer {
             generation++;
             Arrays.fill(farA, null); Arrays.fill(farB, null);
             surfaceA.clear(); surfaceB.clear(); groundA.clear(); groundB.clear();
-            sentA.clear(); sentB.clear(); crossed.clear(); active = false; left = total = 0;
+            seenA.clear(); seenB.clear(); sentA.clear(); sentB.clear(); crossed.clear(); active = false; left = total = 0;
         });
     }
 
@@ -81,6 +84,17 @@ public class IncursionMod implements ModInitializer {
         if (!base.equals(other.getParent()) || other.equals(root(server)) || !Files.isDirectory(other.resolve("region"))) {
             source.sendError(Text.literal("No encuentro ese mundo: " + name));
             return 0;
+        }
+        // Guarda la semilla de B (sirve también para un mundo ya importado)
+        try {
+            var level = net.minecraft.nbt.NbtIo.readCompressed(other.resolve("level.dat"),
+                net.minecraft.nbt.NbtSizeTracker.ofUnlimitedBytes());
+            long seed = level.getCompound("Data").getCompound("WorldGenSettings").getLong("seed");
+            Files.createDirectories(dest);
+            Files.writeString(dest.resolve("semilla.txt"), Long.toString(seed));
+            source.sendFeedback(() -> Text.literal("Semilla de B guardada. Sal del mundo y vuelve a entrar."), false);
+        } catch (IOException e) {
+            source.sendError(Text.literal("No pude leer la semilla de B: " + e.getMessage()));
         }
         if (Files.exists(dest.resolve("region"))) {
             source.sendError(Text.literal("Este mundo ya tiene un mundo B importado."));
@@ -142,6 +156,8 @@ public class IncursionMod implements ModInitializer {
     private static void send(ServerPlayerEntity p) {
         sentA.remove(p.getUuid());
         sentB.remove(p.getUuid());
+        seenA.remove(p.getUuid());
+        seenB.remove(p.getUuid());
         packet(p, -1, 0, 0, new byte[0]);
         for (int l = 1; l < 4; l++) sendFar(p, l);
     }
@@ -252,6 +268,80 @@ public class IncursionMod implements ModInitializer {
         }
     }
 
+    /** Si el otro mundo llega hasta tu cuerpo, mueres aplastado. */
+    private static void crush(ServerWorld world, ServerPlayerEntity p) {
+        int x = p.getBlockX(), z = p.getBlockZ();
+        byte[] d = (world.getRegistryKey() == WORLD_B ? surfaceA : surfaceB).get(ChunkPos.toLong(x >> 4, z >> 4));
+        if (d == null || !p.isAlive()) return;
+        int k = ((z & 15) * 16 + (x & 15)) * 3;
+        int v = ((d[k] & 255) << 16) | ((d[k + 1] & 255) << 8) | (d[k + 2] & 255);
+        if (v == 0) return;
+        float progress = 1f - (float) left / total;
+        int skyY = (int) (430 - 370 * progress * progress - ((v >> 15) - 64 - 63));
+        // En creativo y espectador el juego ignora este daño
+        if (skyY <= p.getY() + p.getHeight()) p.damage(world.getDamageSources().cramming(), Float.MAX_VALUE);
+    }
+
+    /** Revisa los chunks del cielo cercanos (3 por tick) y reenvía los que hayan cambiado. */
+    private static void watch(ServerPlayerEntity p, ServerWorld world) {
+        boolean isB = world.getRegistryKey() == WORLD_B;
+        int r = Math.min(6, distance), side = 2 * r + 1;
+        int cx = p.getBlockX() >> 4, cz = p.getBlockZ() >> 4;
+        Map<Long, Integer> seen = (isB ? seenB : seenA).computeIfAbsent(p.getUuid(), u -> new HashMap<>());
+        seen.keySet().removeIf(k -> Math.max(Math.abs(ChunkPos.getPackedX(k) - cx), Math.abs(ChunkPos.getPackedZ(k) - cz)) > r);
+        for (int n = 0; n < 3; n++) {
+            scan = (scan + 1) % (side * side);
+            ChunkPos pos = new ChunkPos(cx + scan % side - r, cz + scan / side - r);
+            world.getChunkManager().addTicket(TICKET, pos, 0, pos);
+            WorldChunk chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
+            if (chunk == null) continue;
+            byte[] top = surface(chunk), full = detail(world, chunk);
+            int hash = 31 * Arrays.hashCode(top) + Arrays.hashCode(full);
+            Integer old = seen.put(pos.toLong(), hash);
+            if (old != null && old == hash) continue;
+            (isB ? surfaceB : surfaceA).put(pos.toLong(), top);
+            packet(p, isB ? -4 : -2, pos.x, pos.z, top);
+            packet(p, isB ? -6 : -5, pos.x, pos.z, full);
+        }
+    }
+
+    /** Todos los bloques con alguna cara a la vista: 6 bytes por bloque (xz, y, id, caras). */
+    private static byte[] detail(ServerWorld world, WorldChunk chunk) {
+        int lowest = 319, highest = -64;
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 16; x++) {
+                int y = chunk.sampleHeightmap(Heightmap.Type.WORLD_SURFACE, x, z);
+                lowest = Math.min(lowest, y);
+                highest = Math.max(highest, y);
+            }
+        var out = new java.io.ByteArrayOutputStream();
+        BlockPos.Mutable pos = new BlockPos.Mutable(), next = new BlockPos.Mutable();
+        Direction[] faces = {Direction.UP, Direction.DOWN, Direction.WEST, Direction.EAST, Direction.NORTH, Direction.SOUTH};
+        for (int y = Math.max(-64, Math.max(lowest - 8, highest - 80)); y <= highest; y++)
+            for (int z = 0; z < 16; z++)
+                for (int x = 0; x < 16; x++) {
+                    pos.set(chunk.getPos().getStartX() + x, y, chunk.getPos().getStartZ() + z);
+                    BlockState state = chunk.getBlockState(pos);
+                    // Se omiten aire y plantas sin colisión
+                    if (state.isAir() || state.getFluidState().isEmpty() && state.getCollisionShape(world, pos).isEmpty()) continue;
+                    int mask = 0;
+                    for (int f = 0; f < 6; f++) {
+                        next.set(pos, faces[f]);
+                        WorldChunk other = world.getChunkManager().getWorldChunk(next.getX() >> 4, next.getZ() >> 4);
+                        if (other == null) continue;
+                        BlockState n = other.getBlockState(next);
+                        if (!n.isOpaque() && n.getBlock() != state.getBlock()) mask |= 1 << f;
+                    }
+                    if (mask == 0) continue;
+                    int id = Registries.BLOCK.getRawId(state.getBlock());
+                    out.write(z * 16 + x);
+                    out.write((y + 64) >> 8); out.write(y + 64);
+                    out.write(id >> 8); out.write(id);
+                    out.write(mask);
+                }
+        return out.toByteArray();
+    }
+
     private static void tick(MinecraftServer server) {
         if (!active) return;
         ServerWorld a = server.getOverworld(), b = server.getWorld(WORLD_B);
@@ -262,6 +352,7 @@ public class IncursionMod implements ModInitializer {
             ServerWorld to = from == a ? b : a;
             stream(p, from, true);
             stream(p, to, false);
+            watch(p, to);
             int px = p.getBlockX(), pz = p.getBlockZ(), limit = limit(from, px, pz);
             if (p.getY() < limit - 8) crossed.remove(p.getUuid());
             if (p.getY() > limit && crossed.add(p.getUuid())) {
@@ -272,9 +363,13 @@ public class IncursionMod implements ModInitializer {
                 p.fallDistance = 0;
                 // No se borra nada: solo se refresca poco a poco el mundo que acabas de dejar
                 (from == a ? sentA : sentB).remove(p.getUuid());
+                (from == a ? seenA : seenB).remove(p.getUuid());
                 for (int l = 1; l < 4; l++) sendFar(p, l);
             }
-            if (total > 0) collide(p.getServerWorld(), p);
+            if (total > 0) {
+                collide(p.getServerWorld(), p);
+                crush(p.getServerWorld(), p);
+            }
         }
         if (left > 0 && --left == 0) {
             // total no se borra: el otro mundo se queda donde ha chocado
