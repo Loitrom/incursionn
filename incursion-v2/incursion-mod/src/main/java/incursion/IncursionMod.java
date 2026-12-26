@@ -18,6 +18,9 @@ import net.minecraft.world.*;
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
+import net.minecraft.block.*;
+import net.minecraft.particle.ParticleTypes;
+import net.minecraft.sound.*;
 import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
@@ -191,7 +194,7 @@ public class IncursionMod implements ModInitializer {
     private static int limit(ServerWorld world, int x, int z) {
         boolean inB = world.getRegistryKey() == WORLD_B;
         float progress = total > 0 ? 1f - (float) left / total : 0;
-        float base = 430 - 250 * progress * progress;
+        float base = 430 - 370 * progress * progress;
         long key = ChunkPos.toLong(x >> 4, z >> 4);
         // El suelo se anota la primera vez, para que construir una torre no mueva el límite
         int here = (inB ? groundB : groundA).computeIfAbsent(key,
@@ -202,7 +205,42 @@ public class IncursionMod implements ModInitializer {
             int v = ((d[k] & 255) << 16) | ((d[k + 1] & 255) << 8) | (d[k + 2] & 255);
             if (v != 0) there = (v >> 15) - 64;
         }
-        return (int) Math.max(here + 12, Math.min(310, (here + base - (there - 63)) / 2));
+        float middle = (here + base - (there - 63)) / 2;
+        // Cuando los mundos ya casi se tocan no se puede cruzar
+        return middle < here + 12 ? Integer.MAX_VALUE : (int) Math.min(310, middle);
+    }
+
+    /** Destruye el terreno que ocupa el otro mundo y deja en el borde sus bloques. */
+    private static void collide(ServerWorld world, ServerPlayerEntity p) {
+        float progress = 1f - (float) left / total;
+        float base = 430 - 370 * progress * progress;
+        Map<Long, byte[]> sky = world.getRegistryKey() == WORLD_B ? surfaceA : surfaceB;
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        int flags = Block.NOTIFY_LISTENERS | Block.FORCE_STATE;
+        for (int n = 0; n < 250; n++) {
+            int x = p.getBlockX() + world.random.nextBetween(-64, 64);
+            int z = p.getBlockZ() + world.random.nextBetween(-64, 64);
+            byte[] d = sky.get(ChunkPos.toLong(x >> 4, z >> 4));
+            if (d == null || world.getChunkManager().getWorldChunk(x >> 4, z >> 4) == null) continue;
+            int k = ((z & 15) * 16 + (x & 15)) * 3;
+            int v = ((d[k] & 255) << 16) | ((d[k + 1] & 255) << 8) | (d[k + 2] & 255);
+            if (v == 0) continue;
+            int skyY = (int) (base - ((v >> 15) - 64 - 63));
+            int top = world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z) - 1;
+            if (top < skyY) continue; // todavía no se tocan
+            int target = Math.max(skyY, top - 8); // como mucho 8 bloques por golpe
+            for (int y = top; y >= target; y--) {
+                BlockState state = world.getBlockState(pos.set(x, y, z));
+                if (state.getHardness(world, pos) < 0) continue; // lecho de roca
+                world.setBlockState(pos, y == skyY ? Registries.BLOCK.get(v & 32767).getDefaultState()
+                    : Blocks.AIR.getDefaultState(), flags);
+            }
+            if (world.random.nextInt(25) == 0)
+                world.spawnParticles(ParticleTypes.EXPLOSION, x, target + 1, z, 1, 0, 0, 0, 0);
+            if (world.random.nextInt(200) == 0)
+                world.playSound(null, pos.set(x, target, z), SoundEvents.ENTITY_LIGHTNING_BOLT_THUNDER,
+                    SoundCategory.BLOCKS, 2f, 0.6f);
+        }
     }
 
     private static void tick(MinecraftServer server) {
@@ -221,19 +259,16 @@ public class IncursionMod implements ModInitializer {
                 to.getChunk(px >> 4, pz >> 4);
                 int ground = to.getTopY(Heightmap.Type.MOTION_BLOCKING, px, pz);
                 p.addStatusEffect(new StatusEffectInstance(StatusEffects.SLOW_FALLING, 600));
-                p.teleport(to, p.getX(), Math.max(limit(to, px, pz) - 4, ground + 3), p.getZ(), p.getYaw(), -p.getPitch());
+                p.teleport(to, p.getX(), Math.max(Math.min(limit(to, px, pz), limit) - 4, ground + 3), p.getZ(), p.getYaw(), -p.getPitch());
                 p.fallDistance = 0;
                 // No se borra nada: solo se refresca poco a poco el mundo que acabas de dejar
                 (from == a ? sentA : sentB).remove(p.getUuid());
                 for (int l = 1; l < 4; l++) sendFar(p, l);
-            } else if (left > 0 && left < total / 20 && left % 10 == 0) {
-                int x = px + from.random.nextBetween(-48, 48), z = pz + from.random.nextBetween(-48, 48);
-                from.createExplosion(null, x, from.getTopY(Heightmap.Type.WORLD_SURFACE, x, z), z, 6f,
-                    World.ExplosionSourceType.TNT);
             }
+            if (total > 0) collide(p.getServerWorld(), p);
         }
         if (left > 0 && --left == 0) {
-            total = 0;
+            // total no se borra: el otro mundo se queda donde ha chocado
             server.getPlayerManager().getPlayerList().forEach(p -> packet(p, -3, 0, 0, new byte[0]));
         }
     }

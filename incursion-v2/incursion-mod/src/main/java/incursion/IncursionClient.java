@@ -224,7 +224,7 @@ public class IncursionClient implements ClientModInitializer {
         if (sky == null) return;
         Vec3d cam = context.camera().getPos();
         float progress = sky.total() > 0 ? 1f - (float) left / sky.total() : 0;
-        float base = 430 - 250 * progress * progress;
+        float base = 430 - 370 * progress * progress;
         Matrix4f camera = new Matrix4f(RenderSystem.getModelViewMatrix())
             .mul(context.matrixStack().peek().getPositionMatrix());
         float near = 0.05f, farPlane = 20000f;
