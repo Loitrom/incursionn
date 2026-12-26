@@ -19,7 +19,7 @@ import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
 import net.minecraft.block.*;
-import net.minecraft.particle.ParticleTypes;
+import net.minecraft.particle.*;
 import net.minecraft.sound.*;
 import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.util.math.BlockPos;
@@ -38,6 +38,7 @@ public class IncursionMod implements ModInitializer {
     private static final Map<UUID, Set<Long>> sentA = new HashMap<>(), sentB = new HashMap<>();
     private static final Map<Long, byte[]> surfaceA = new HashMap<>(), surfaceB = new HashMap<>();
     private static final Map<Long, Integer> groundA = new HashMap<>(), groundB = new HashMap<>();
+    private static int cursor;
     private static final ChunkTicketType<ChunkPos> TICKET =
         ChunkTicketType.create("incursion", Comparator.comparingLong((ChunkPos c) -> c.toLong()), 100);
 
@@ -217,9 +218,11 @@ public class IncursionMod implements ModInitializer {
         Map<Long, byte[]> sky = world.getRegistryKey() == WORLD_B ? surfaceA : surfaceB;
         BlockPos.Mutable pos = new BlockPos.Mutable();
         int flags = Block.NOTIFY_LISTENERS | Block.FORCE_STATE;
-        for (int n = 0; n < 250; n++) {
-            int x = p.getBlockX() + world.random.nextBetween(-64, 64);
-            int z = p.getBlockZ() + world.random.nextBetween(-64, 64);
+        // Barrido completo de 193x193 columnas en poco más de un segundo
+        for (int n = 0; n < 1500; n++) {
+            cursor = (cursor + 1) % (193 * 193);
+            int x = p.getBlockX() + cursor % 193 - 96;
+            int z = p.getBlockZ() + cursor / 193 - 96;
             byte[] d = sky.get(ChunkPos.toLong(x >> 4, z >> 4));
             if (d == null || world.getChunkManager().getWorldChunk(x >> 4, z >> 4) == null) continue;
             int k = ((z & 15) * 16 + (x & 15)) * 3;
@@ -227,17 +230,23 @@ public class IncursionMod implements ModInitializer {
             if (v == 0) continue;
             int skyY = (int) (base - ((v >> 15) - 64 - 63));
             int top = world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z) - 1;
-            if (top < skyY) continue; // todavía no se tocan
-            int target = Math.max(skyY, top - 8); // como mucho 8 bloques por golpe
+            if (top <= skyY) continue; // todavía no se tocan
+            // El otro mundo no cede: el tuyo se rompe justo hasta donde él llega
+            int contact = skyY;
+            int target = Math.max(contact, top - 32);
+            BlockState broken = world.getBlockState(pos.set(x, top, z));
             for (int y = top; y >= target; y--) {
                 BlockState state = world.getBlockState(pos.set(x, y, z));
                 if (state.getHardness(world, pos) < 0) continue; // lecho de roca
-                world.setBlockState(pos, y == skyY ? Registries.BLOCK.get(v & 32767).getDefaultState()
+                world.setBlockState(pos, y == contact ? Registries.BLOCK.get(v & 32767).getDefaultState()
                     : Blocks.AIR.getDefaultState(), flags);
             }
-            if (world.random.nextInt(25) == 0)
+            if (world.random.nextInt(12) == 0 && !broken.isAir())
+                world.spawnParticles(new BlockStateParticleEffect(ParticleTypes.BLOCK, broken),
+                    x, target + 2, z, 12, 0.5, 0.5, 0.5, 0.2);
+            if (world.random.nextInt(60) == 0)
                 world.spawnParticles(ParticleTypes.EXPLOSION, x, target + 1, z, 1, 0, 0, 0, 0);
-            if (world.random.nextInt(200) == 0)
+            if (world.random.nextInt(500) == 0)
                 world.playSound(null, pos.set(x, target, z), SoundEvents.ENTITY_LIGHTNING_BOLT_THUNDER,
                     SoundCategory.BLOCKS, 2f, 0.6f);
         }
