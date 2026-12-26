@@ -6,26 +6,27 @@ import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.text.Text;
 
 public class ConfigScreen extends Screen {
-    private static int radius = 4, step = 2;
+    static int distance = 12;
+    private static boolean far = false;
 
     public ConfigScreen() { super(Text.literal("Incursion")); }
 
     @Override protected void init() {
         int x = width / 2 - 100, y = height / 2 - 40;
-        addDrawableChild(ButtonWidget.builder(size(), b -> {
-            radius = radius % 4 + 1;
-            b.setMessage(size());
+        addDrawableChild(ButtonWidget.builder(distanceText(), b -> {
+            distance = distance >= 32 ? 4 : distance + 4;
+            b.setMessage(distanceText());
         }).dimensions(x, y, 200, 20).build());
-        addDrawableChild(ButtonWidget.builder(quality(), b -> {
-            step = step == 2 ? 1 : 2;
-            b.setMessage(quality());
+        addDrawableChild(ButtonWidget.builder(farText(), b -> {
+            far = !far;
+            b.setMessage(farText());
         }).dimensions(x, y + 24, 200, 20).build());
         addDrawableChild(ButtonWidget.builder(Text.literal("Aplicar"), b -> {
-            ClientPlayNetworking.send(new ConfigPayload(radius, step));
+            ClientPlayNetworking.send(new ConfigPayload(distance, far ? 1 : 0));
             close();
         }).dimensions(x, y + 56, 200, 20).build());
     }
 
-    private static Text size() { return Text.literal("Tamaño: " + 2 * WorldReader.RADII[radius - 1] + " bloques"); }
-    private static Text quality() { return Text.literal("Detalle cercano: " + (step == 2 ? "normal" : "máximo")); }
+    private static Text distanceText() { return Text.literal("Distancia del cielo: " + distance + " chunks"); }
+    private static Text farText() { return Text.literal("Fondo lejano: " + (far ? "sí" : "no")); }
 }

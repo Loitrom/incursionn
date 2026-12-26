@@ -12,6 +12,7 @@ import net.minecraft.client.render.model.BakedModel;
 import net.minecraft.client.texture.*;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.random.Random;
 import net.minecraft.client.gl.VertexBuffer;
 import net.minecraft.client.option.KeyBinding;
@@ -25,17 +26,30 @@ import java.util.*;
 public class IncursionClient implements ClientModInitializer {
     private static SkyPayload sky;
     private static final VertexBuffer[] meshes = new VertexBuffer[4];
+    private static final Map<Long, byte[]> data = new HashMap<>();
+    private static final Map<Long, VertexBuffer> chunks = new HashMap<>();
+    private static final Set<Long> dirty = new LinkedHashSet<>();
     private static int left, lastMapColor;
 
     @Override public void onInitializeClient() {
         KeyBinding key = KeyBindingHelper.registerKeyBinding(
             new KeyBinding("Incursion: configurar", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_K, "Incursion"));
         ClientPlayNetworking.registerGlobalReceiver(SkyPayload.ID, (p, ctx) -> {
-            sky = p; left = p.left(); if (p.level() == 0) close(); build(p);
+            sky = p; left = p.left();
+            if (p.level() == -1) close();
+            else if (p.level() == -2) {
+                int x = p.radius(), z = p.step();
+                data.put(ChunkPos.toLong(x, z), p.cells());
+                // También se rehacen los vecinos para cerrar las paredes del borde
+                dirty.add(ChunkPos.toLong(x, z));
+                dirty.add(ChunkPos.toLong(x - 1, z));
+                dirty.add(ChunkPos.toLong(x, z - 1));
+            } else if (p.level() > 0) build(p);
         });
         ClientPlayConnectionEvents.DISCONNECT.register((h, c) -> c.execute(() -> { sky = null; close(); }));
         ClientTickEvents.END_CLIENT_TICK.register(c -> {
             if (left > 0 && !c.isPaused()) left--;
+            if (c.player != null) update(c.player.getBlockX() >> 4, c.player.getBlockZ() >> 4);
             while (key.wasPressed()) c.setScreen(new ConfigScreen());
         });
         WorldRenderEvents.AFTER_TRANSLUCENT.register(IncursionClient::render);
@@ -43,14 +57,75 @@ public class IncursionClient implements ClientModInitializer {
 
     private static void close() {
         for (int l = 0; l < 4; l++) if (meshes[l] != null) { meshes[l].close(); meshes[l] = null; }
+        chunks.values().forEach(VertexBuffer::close);
+        chunks.clear(); data.clear(); dirty.clear();
+    }
+
+    private static void update(int cx, int cz) {
+        int max = ConfigScreen.distance + 2;
+        for (var it = data.keySet().iterator(); it.hasNext();) {
+            long k = it.next();
+            if (Math.max(Math.abs(ChunkPos.getPackedX(k) - cx), Math.abs(ChunkPos.getPackedZ(k) - cz)) <= max) continue;
+            VertexBuffer old = chunks.remove(k);
+            if (old != null) old.close();
+            it.remove();
+        }
+        var it = dirty.iterator();
+        for (int n = 0; n < 8 && it.hasNext(); n++) {
+            long k = it.next();
+            it.remove();
+            if (data.containsKey(k)) buildChunk(k);
+        }
+    }
+
+    private static int cell(int cx, int cz, int x, int z) {
+        if (x > 15) { cx++; x = 0; }
+        if (z > 15) { cz++; z = 0; }
+        byte[] d = data.get(ChunkPos.toLong(cx, cz));
+        return d == null ? 0 : value(d, z * 16 + x);
+    }
+
+    private static void buildChunk(long key) {
+        VertexBuffer old = chunks.remove(key);
+        if (old != null) old.close();
+        int cx = ChunkPos.getPackedX(key), cz = ChunkPos.getPackedZ(key);
+        BufferBuilder b = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_TEXTURE_COLOR);
+        Map<Integer, Look> looks = new HashMap<>();
+        boolean any = false;
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 16; x++) {
+                int v = cell(cx, cz, x, z);
+                if (v == 0) continue;
+                any = true;
+                Look look = looks.computeIfAbsent(v & 32767, IncursionClient::look);
+                float y = -((v >> 15) - 127);
+                quad(b, look.top, look.topColor, 1f, x, y, z, x + 1, y, z, x + 1, y, z + 1, x, y, z + 1);
+                for (int axis = 0; axis < 2; axis++) {
+                    int o = axis == 0 ? cell(cx, cz, x + 1, z) : cell(cx, cz, x, z + 1);
+                    float y2 = -((o >> 15) - 127);
+                    if (o == 0 || y2 == y) continue;
+                    int parts = Math.min(24, (int) Math.abs(y2 - y));
+                    for (int q = 0; q < parts; q++) {
+                        float a0 = y + (y2 - y) * q / parts, a1 = y + (y2 - y) * (q + 1) / parts;
+                        if (axis == 0) quad(b, look.side, look.sideColor, .7f, x + 1, a0, z, x + 1, a1, z, x + 1, a1, z + 1, x + 1, a0, z + 1);
+                        else quad(b, look.side, look.sideColor, .55f, x, a0, z + 1, x, a1, z + 1, x + 1, a1, z + 1, x + 1, a0, z + 1);
+                    }
+                }
+            }
+        if (!any) return;
+        VertexBuffer mesh = new VertexBuffer(VertexBuffer.Usage.STATIC);
+        mesh.bind();
+        mesh.upload(b.end());
+        VertexBuffer.unbind();
+        chunks.put(key, mesh);
     }
 
     // Una malla por nivel, guardada en la tarjeta gráfica
     private static void build(SkyPayload sky) {
         int level = sky.level(), s = sky.step(), n = 2 * sky.radius() / s;
-        int hole = level == 0 ? 0 : WorldReader.RADII[level - 1];
+        int hole = level <= 1 ? 0 : WorldReader.RADII[level - 1];
         if (meshes[level] != null) { meshes[level].close(); meshes[level] = null; }
-        boolean textured = level == 0;
+        boolean textured = false;
         byte[] data = sky.cells();
         BufferBuilder b = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS,
             textured ? VertexFormats.POSITION_TEXTURE_COLOR : VertexFormats.POSITION_COLOR);
@@ -137,23 +212,26 @@ public class IncursionClient implements ClientModInitializer {
         Vec3d cam = context.camera().getPos();
         float progress = sky.total() > 0 ? 1f - (float) left / sky.total() : 0;
         float base = 430 - 250 * progress * progress;
-        var matrices = context.matrixStack();
-        matrices.push();
-        matrices.translate(-cam.x, base - cam.y, -cam.z);
-        Matrix4f view = new Matrix4f(RenderSystem.getModelViewMatrix()).mul(matrices.peek().getPositionMatrix());
-        matrices.pop();
+        Matrix4f camera = new Matrix4f(RenderSystem.getModelViewMatrix())
+            .mul(context.matrixStack().peek().getPositionMatrix());
+        float near = 0.05f, farPlane = 20000f;
+        Matrix4f projection = new Matrix4f(context.projectionMatrix());
+        projection.m22(-(farPlane + near) / (farPlane - near)).m32(-2 * farPlane * near / (farPlane - near));
         RenderSystem.enableDepthTest();
         RenderSystem.disableCull();
-        // Misma proyección, pero con el plano lejano a 20000 bloques para que no se corte
-        float near = 0.05f, far = 20000f;
-        Matrix4f projection = new Matrix4f(context.projectionMatrix());
-        projection.m22(-(far + near) / (far - near)).m32(-2 * far * near / (far - near));
+        // Fondo lejano, un poco más alto para que no tape los chunks con textura
+        Matrix4f view = new Matrix4f(camera).translate((float) -cam.x, (float) (base + 12 - cam.y), (float) -cam.z);
+        for (VertexBuffer mesh : meshes) {
+            if (mesh == null) continue;
+            mesh.bind();
+            mesh.draw(view, projection, GameRenderer.getPositionColorProgram());
+        }
         RenderSystem.setShaderTexture(0, SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE);
-        for (int l = 0; l < meshes.length; l++) {
-            if (meshes[l] == null) continue;
-            meshes[l].bind();
-            meshes[l].draw(view, projection, l == 0 ? GameRenderer.getPositionTexColorProgram()
-                : GameRenderer.getPositionColorProgram());
+        for (var entry : chunks.entrySet()) {
+            double x = ChunkPos.getPackedX(entry.getKey()) * 16 - cam.x, z = ChunkPos.getPackedZ(entry.getKey()) * 16 - cam.z;
+            view.set(camera).translate((float) x, (float) (base - cam.y), (float) z);
+            entry.getValue().bind();
+            entry.getValue().draw(view, projection, GameRenderer.getPositionTexColorProgram());
         }
         VertexBuffer.unbind();
         RenderSystem.enableCull();

@@ -17,26 +17,35 @@ import net.minecraft.util.WorldSavePath;
 import net.minecraft.world.*;
 import java.io.IOException;
 import java.nio.file.*;
+import java.util.*;
+import net.minecraft.server.world.ChunkTicketType;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.ChunkPos;
+import net.minecraft.world.chunk.WorldChunk;
 import static net.minecraft.server.command.CommandManager.*;
 
 public class IncursionMod implements ModInitializer {
     public static final RegistryKey<World> WORLD_B =
         RegistryKey.of(RegistryKeys.WORLD, Identifier.of("incursion", "mundo_b"));
-    private static int levels = 4, step = 2, left, total;
+    private static int left, total, distance = 12;
+    private static boolean active, far = false;
     private static volatile int generation;
-    private static int usedStep = 2;
-    private static final byte[][] skyB = new byte[4][], skyA = new byte[4][];
-    private static final java.util.Set<java.util.UUID> crossed = new java.util.HashSet<>();
+    private static final byte[][] farB = new byte[4][], farA = new byte[4][];
+    private static final Set<UUID> crossed = new HashSet<>();
+    private static final Map<UUID, Set<Long>> sent = new HashMap<>();
+    private static final Map<Long, byte[]> surfaceA = new HashMap<>(), surfaceB = new HashMap<>();
+    private static final Map<Long, Integer> groundA = new HashMap<>(), groundB = new HashMap<>();
+    private static final ChunkTicketType<ChunkPos> TICKET =
+        ChunkTicketType.create("incursion", Comparator.comparingLong((ChunkPos c) -> c.toLong()), 100);
 
     @Override public void onInitialize() {
         PayloadTypeRegistry.playS2C().register(SkyPayload.ID, SkyPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(ConfigPayload.ID, ConfigPayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(ConfigPayload.ID, (p, ctx) -> {
             if (!ctx.player().hasPermissionLevel(2)) return;
-            levels = Math.max(1, Math.min(4, p.radius()));
-            step = p.step() <= 1 ? 1 : 2;
+            distance = Math.max(4, Math.min(32, p.radius()));
+            far = p.step() == 1;
             reload(ctx.server());
-            ctx.player().sendMessage(Text.literal("Cargando cielo en segundo plano..."));
         });
         CommandRegistrationCallback.EVENT.register((d, access, env) -> d.register(literal("incursion")
             .requires(s -> s.hasPermissionLevel(2))
@@ -44,16 +53,17 @@ public class IncursionMod implements ModInitializer {
                 .executes(c -> importWorld(c.getSource(), StringArgumentType.getString(c, "mundo")))))
             .then(literal("start").then(argument("minutos", IntegerArgumentType.integer(1, 60))
                 .executes(c -> { total = left = IntegerArgumentType.getInteger(c, "minutos") * 1200;
-                    sendAll(c.getSource().getServer()); return 1; })))
-            .then(literal("stop").executes(c -> { left = total = 0; sendAll(c.getSource().getServer()); return 1; }))));
+                    c.getSource().getServer().getPlayerManager().getPlayerList().forEach(p -> packet(p, -3, 0, 0, new byte[0])); return 1; })))
+            .then(literal("stop").executes(c -> { left = total = 0; c.getSource().getServer().getPlayerManager().getPlayerList().forEach(p -> packet(p, -3, 0, 0, new byte[0])); return 1; }))));
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            if (skyB[0] == null) reload(server); else send(handler.player);
+            sent.remove(handler.player.getUuid()); if (!active) reload(server); else send(handler.player);
         });
         ServerTickEvents.END_SERVER_TICK.register(IncursionMod::tick);
         ServerLifecycleEvents.SERVER_STOPPED.register(s -> {
             generation++;
-            java.util.Arrays.fill(skyA, null); java.util.Arrays.fill(skyB, null);
-            crossed.clear(); left = total = 0;
+            Arrays.fill(farA, null); Arrays.fill(farB, null);
+            surfaceA.clear(); surfaceB.clear(); groundA.clear(); groundB.clear();
+            sent.clear(); crossed.clear(); active = false; left = total = 0;
         });
     }
 
@@ -92,22 +102,23 @@ public class IncursionMod implements ModInitializer {
 
     private static void reload(MinecraftServer server) {
         if (!Files.isDirectory(dirB(server).resolve("region"))) return;
+        active = true;
+        Arrays.fill(farA, null); Arrays.fill(farB, null);
+        sent.clear();
+        sendAll(server);
+        int gen = ++generation;
+        if (!far) return;
         server.saveAll(true, true, false);
         Path a = root(server), b = dirB(server);
-        int gen = ++generation, count = levels, near = step;
         Thread worker = new Thread(() -> {
-            for (int l = 0; l < count && gen == generation; l++) {
-                int level = l, s = WorldReader.step(l, near);
-                byte[] newB = WorldReader.read(b, WorldReader.RADII[l], s);
-                byte[] newA = WorldReader.read(a, WorldReader.RADII[l], s);
+            for (int l = 1; l < 4 && gen == generation; l++) {
+                int level = l, step = WorldReader.step(l, 2);
+                byte[] newB = WorldReader.read(b, WorldReader.RADII[l], step);
+                byte[] newA = WorldReader.read(a, WorldReader.RADII[l], step);
                 server.execute(() -> {
                     if (gen != generation) return;
-                    if (level == 0) {
-                        usedStep = near;
-                        java.util.Arrays.fill(skyA, null); java.util.Arrays.fill(skyB, null);
-                    }
-                    skyB[level] = newB; skyA[level] = newA;
-                    server.getPlayerManager().getPlayerList().forEach(p -> send(p, level));
+                    farB[level] = newB; farA[level] = newA;
+                    server.getPlayerManager().getPlayerList().forEach(p -> sendFar(p, level));
                 });
             }
         }, "incursion-lector");
@@ -115,51 +126,99 @@ public class IncursionMod implements ModInitializer {
         worker.start();
     }
 
-    private static void send(ServerPlayerEntity p, int l) {
-        byte[] cells = p.getServerWorld().getRegistryKey() == WORLD_B ? skyA[l] : skyB[l];
-        if (cells == null) return;
-        ServerPlayNetworking.send(p, new SkyPayload(total, left, l, WorldReader.RADII[l],
-            WorldReader.step(l, usedStep), cells));
+    // level: -1 reiniciar, -2 un chunk (radius=x, step=z), -3 solo el reloj, 1..3 fondo lejano
+    private static void packet(ServerPlayerEntity p, int level, int x, int z, byte[] data) {
+        ServerPlayNetworking.send(p, new SkyPayload(total, left, level, x, z, data));
     }
 
-    private static void send(ServerPlayerEntity p) { for (int l = 0; l < 4; l++) send(p, l); }
+    private static void sendFar(ServerPlayerEntity p, int l) {
+        byte[] data = p.getServerWorld().getRegistryKey() == WORLD_B ? farA[l] : farB[l];
+        if (data != null) packet(p, l, WorldReader.RADII[l], WorldReader.step(l, 2), data);
+    }
+
+    private static void send(ServerPlayerEntity p) {
+        sent.remove(p.getUuid());
+        packet(p, -1, 0, 0, new byte[0]);
+        for (int l = 1; l < 4; l++) sendFar(p, l);
+    }
 
     private static void sendAll(MinecraftServer s) { s.getPlayerManager().getPlayerList().forEach(IncursionMod::send); }
 
-    private static int height(byte[][] data, int x, int z) {
-        for (int l = 0; l < 4; l++) {
-            int r = WorldReader.RADII[l], s = WorldReader.step(l, usedStep);
-            if (data[l] == null || x < -r || x >= r || z < -r || z >= r) continue;
-            int k = ((z + r) / s * (2 * r / s) + (x + r) / s) * 3;
-            int v = ((data[l][k] & 255) << 16) | ((data[l][k + 1] & 255) << 8) | (data[l][k + 2] & 255);
-            if (v != 0) return (v >> 15) - 64;
-        }
-        return 63;
+    private static byte[] surface(WorldChunk chunk) {
+        byte[] out = new byte[768];
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 16; x++) {
+                int y = chunk.sampleHeightmap(Heightmap.Type.MOTION_BLOCKING, x, z);
+                pos.set(chunk.getPos().getStartX() + x, y, chunk.getPos().getStartZ() + z);
+                int id = Registries.BLOCK.getRawId(chunk.getBlockState(pos).getBlock());
+                if (id == 0) continue;
+                int v = ((y + 64) << 15) | id, k = (z * 16 + x) * 3;
+                out[k] = (byte) (v >> 16); out[k + 1] = (byte) (v >> 8); out[k + 2] = (byte) v;
+            }
+        return out;
+    }
+
+    /** Pide al otro mundo los chunks cercanos (generándolos si hace falta) y los envía poco a poco. */
+    private static void stream(ServerPlayerEntity p, ServerWorld other) {
+        int cx = p.getBlockX() >> 4, cz = p.getBlockZ() >> 4;
+        Set<Long> done = sent.computeIfAbsent(p.getUuid(), u -> new HashSet<>());
+        done.removeIf(k -> Math.max(Math.abs(ChunkPos.getPackedX(k) - cx), Math.abs(ChunkPos.getPackedZ(k) - cz)) > distance + 2);
+        Map<Long, byte[]> cache = other.getRegistryKey() == WORLD_B ? surfaceB : surfaceA;
+        int pending = 0, sentNow = 0;
+        for (int r = 0; r <= distance; r++)
+            for (int dx = -r; dx <= r; dx++)
+                for (int dz = -r; dz <= r; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                    ChunkPos pos = new ChunkPos(cx + dx, cz + dz);
+                    if (done.contains(pos.toLong())) continue;
+                    other.getChunkManager().addTicket(TICKET, pos, 0, pos);
+                    WorldChunk chunk = other.getChunkManager().getWorldChunk(pos.x, pos.z);
+                    if (chunk != null) {
+                        byte[] data = surface(chunk);
+                        cache.put(pos.toLong(), data);
+                        packet(p, -2, pos.x, pos.z, data);
+                        done.add(pos.toLong());
+                        sentNow++;
+                    } else pending++;
+                    if (pending >= 8 || sentNow >= 4) return;
+                }
     }
 
     /** Mitad de la distancia entre el suelo de aquí y la superficie que hay encima. */
-    private static int limit(boolean inB, int x, int z) {
+    private static int limit(ServerWorld world, int x, int z) {
+        boolean inB = world.getRegistryKey() == WORLD_B;
         float progress = total > 0 ? 1f - (float) left / total : 0;
         float base = 430 - 250 * progress * progress;
-        int here = height(inB ? skyB : skyA, x, z), there = height(inB ? skyA : skyB, x, z);
+        long key = ChunkPos.toLong(x >> 4, z >> 4);
+        // El suelo se anota la primera vez, para que construir una torre no mueva el límite
+        int here = (inB ? groundB : groundA).computeIfAbsent(key,
+            k -> world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z));
+        int there = 63, k = ((z & 15) * 16 + (x & 15)) * 3;
+        byte[] d = (inB ? surfaceA : surfaceB).get(key);
+        if (d != null) {
+            int v = ((d[k] & 255) << 16) | ((d[k + 1] & 255) << 8) | (d[k + 2] & 255);
+            if (v != 0) there = (v >> 15) - 64;
+        }
         return (int) Math.max(here + 12, Math.min(310, (here + base - (there - 63)) / 2));
     }
 
     private static void tick(MinecraftServer server) {
-        if (skyB[0] == null) return;
+        if (!active) return;
         ServerWorld a = server.getOverworld(), b = server.getWorld(WORLD_B);
-        for (ServerPlayerEntity p : java.util.List.copyOf(server.getPlayerManager().getPlayerList())) {
+        if (b == null) return;
+        for (ServerPlayerEntity p : List.copyOf(server.getPlayerManager().getPlayerList())) {
             ServerWorld from = p.getServerWorld();
             if (from != a && from != b) continue;
-            int px = p.getBlockX(), pz = p.getBlockZ(), limit = limit(from == b, px, pz);
-            // Tras cruzar hay que bajar un poco antes de poder volver
+            ServerWorld to = from == a ? b : a;
+            stream(p, to);
+            int px = p.getBlockX(), pz = p.getBlockZ(), limit = limit(from, px, pz);
             if (p.getY() < limit - 8) crossed.remove(p.getUuid());
-            if (b != null && p.getY() > limit && crossed.add(p.getUuid())) {
-                ServerWorld to = from == a ? b : a;
+            if (p.getY() > limit && crossed.add(p.getUuid())) {
                 to.getChunk(px >> 4, pz >> 4);
                 int ground = to.getTopY(Heightmap.Type.MOTION_BLOCKING, px, pz);
                 p.addStatusEffect(new StatusEffectInstance(StatusEffects.SLOW_FALLING, 600));
-                p.teleport(to, p.getX(), Math.max(limit(to == b, px, pz) - 4, ground + 3), p.getZ(), p.getYaw(), -p.getPitch());
+                p.teleport(to, p.getX(), Math.max(limit(to, px, pz) - 4, ground + 3), p.getZ(), p.getYaw(), -p.getPitch());
                 p.fallDistance = 0;
                 send(p);
             } else if (left > 0 && left < total / 20 && left % 10 == 0) {
@@ -168,6 +227,9 @@ public class IncursionMod implements ModInitializer {
                     World.ExplosionSourceType.TNT);
             }
         }
-        if (left > 0 && --left == 0) { total = 0; sendAll(server); }
+        if (left > 0 && --left == 0) {
+            total = 0;
+            server.getPlayerManager().getPlayerList().forEach(p -> packet(p, -3, 0, 0, new byte[0]));
+        }
     }
 }
